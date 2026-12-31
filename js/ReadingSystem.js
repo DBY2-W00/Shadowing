@@ -267,18 +267,8 @@ export class ReadingSystem {
     this.unitView.updateNav(unitIndex, this.state.units.length);
 
     try {
-      let subtitleUrl = unit.srt || unit.lrc;
-      let rawText;
-      try {
-        rawText = await this.prefetch.loadLrc(subtitleUrl, signal);
-      } catch (err) {
-        if (err?.name === 'AbortError' || !subtitleUrl?.toLowerCase().split('?')[0].endsWith('.lrc')) {
-          throw err;
-        }
-        const srtUrl = subtitleUrl.replace(/\.lrc(\?.*)?$/i, '.srt$1');
-        rawText = await this.prefetch.loadLrc(srtUrl, signal);
-        subtitleUrl = srtUrl;
-      }
+      const subtitleUrl = unit.lrc;
+      const rawText = await this.prefetch.loadLrc(subtitleUrl, signal);
       if (loadId !== this.unitLoadId) return;
 
       this.currentIsSRT = subtitleUrl.toLowerCase().split('?')[0].endsWith('.srt');

@@ -58,19 +58,48 @@ export class BookService {
       throw new Error(`HTTP ${response.status}`);
     }
     const data = await response.json();
+
+    // 整本书的默认字幕格式：不写就是 lrc，新标日写 "subtitle": "srt"
+    const defaultExt = String(data.subtitle || 'lrc')
+      .trim()
+      .replace(/^\./, '')
+      .toLowerCase() || 'lrc';
+
+    const resolveUrl = (val) => {
+      if (!val) return '';
+      if (/^(https?:)?\/\//i.test(val) || val.startsWith('/') || val.startsWith('./') || val.startsWith('../')) {
+        return val;
+      }
+      return `${bookPath}/${val}`;
+    };
+
     const units = (Array.isArray(data.units) ? data.units : [])
       .filter((unit) => unit?.filename)
-      .map((unit, index) => ({
-        ...unit,
-        id: index + 1,
-        title: unit.title || `Unit ${index + 1}`,
-        audio: `${bookPath}/${unit.filename}.mp3`,
-        lrc: `${bookPath}/${unit.filename}.lrc`,
-      }));
+      .map((unit, index) => {
+        const ext = String(unit.subtitle || defaultExt)
+          .trim()
+          .replace(/^\./, '')
+          .toLowerCase() || defaultExt;
+
+        const subtitleUrl = unit.srt
+          ? resolveUrl(unit.srt)
+          : unit.lrc
+            ? resolveUrl(unit.lrc)
+            : `${bookPath}/${unit.filename}.${ext}`;
+
+        return {
+          ...unit,
+          id: index + 1,
+          title: unit.title || `Unit ${index + 1}`,
+          audio: unit.audio ? resolveUrl(unit.audio) : `${bookPath}/${unit.filename}.mp3`,
+          // 统一放进 lrc 字段，兼容 PrefetchService 的加载与预加载
+          lrc: subtitleUrl,
+        };
+      });
 
     return {
       units,
-      coverUrl: data.cover ? `${bookPath}/${data.cover}` : '',
+      coverUrl: data.cover ? resolveUrl(data.cover) : '',
       bookName: data.name || book.title || '',
       bookLevel: data.level || book.key || '',
     };
