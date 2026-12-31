@@ -1,0 +1,15 @@
+mkdir out
+for %i in (*.m4a) do ffmpeg -ss 4.60 -i "%i" -vn -af "highpass=f=80,afftdn=nr=12:nf=-30,loudnorm=I=-14:TP=-1.5:LRA=11" -ac 1 -ar 44100 -c:a libmp3lame -b:a 64k "out\%~ni.mp3"
+
+
+# 1. 查看变更（可选）
+git status
+
+# 2. 暂存全部改动
+git add .
+
+# 3. 提交，填写备注
+git commit -m "更新初级上json"
+
+# 4. 推送到远程
+git push
