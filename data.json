@@ -43,12 +43,12 @@
     {
       "key": "SJ1",
       "title": "新标日初级上册",
-      "path": "./SJ1"
+      "path": "./books/SJ1"
     },
     {
       "key": "SJ2",
       "title": "新标日初级下册",
-      "path": "./SJ2"
+      "path": "./books/SJ2"
     }
   ]
 }
