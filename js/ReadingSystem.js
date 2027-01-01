@@ -275,7 +275,8 @@ export class ReadingSystem {
       this.currentUnitKey = `${this.state.bookKey}/${subtitleUrl.split('/').pop()}`;
 
       const parser = this.currentIsSRT ? SRTParser : LRCParser;
-      this.state.currentLyrics = parser.parse(rawText, this.config.PLAYER.TIME_OFFSET);
+      const offset = this.currentIsSRT ? 0 : this.config.PLAYER.TIME_OFFSET;
+      this.state.currentLyrics = parser.parse(rawText, offset);
 
       if (this.currentIsSRT) {
         const patched = this.adjuster.applyPatches(this.currentUnitKey, this.state.currentLyrics);

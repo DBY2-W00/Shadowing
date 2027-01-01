@@ -1,4 +1,4 @@
-// js/utils/SubtitleAdjuster.js
+// js/SubtitleAdjuster.js
 import { SRTParser } from './utils/SRTParser.js';
 
 const STORAGE_PREFIX = 'srt_adjust_';
