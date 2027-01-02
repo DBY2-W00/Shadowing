@@ -38,6 +38,7 @@ export class AudioController {
     this.pendingTime = 0;
     this.rate = 1;
     this.waiting = false;
+    this.rafId = null;
     this.abort = new AbortController();
 
     this.#bind();
@@ -65,6 +66,7 @@ export class AudioController {
     const rate = Number.isFinite(options.playbackRate) ? options.playbackRate : this.rate;
     this.rate = rate;
 
+    this.#stopTickLoop();
     this.audio.pause();
     // 换源时浏览器会把 playbackRate 重置为 defaultPlaybackRate，需同步默认值
     this.audio.defaultPlaybackRate = rate;
@@ -124,6 +126,7 @@ export class AudioController {
 
   reset() {
     if (!this.audio) return;
+    this.#stopTickLoop();
     this.setWaiting(false);
     this.audio.pause();
     this.audio.removeAttribute('src');
@@ -231,10 +234,14 @@ export class AudioController {
 
     if (!this.audio) return;
 
-    const tick = throttle(() => {
+    const runTick = () => {
+      if (!this.audio || this.audio.seeking) return;
       this.updateProgress();
       this.onTick?.(this.currentTime, this.duration);
-    }, 1000 / 30);
+    };
+
+    // timeupdate 保留作兜底（锁屏或切后台时 rAF 会暂停）
+    const tick = throttle(runTick, 1000 / 30);
 
     on(this.audio, 'timeupdate', tick, { signal });
     on(this.audio, 'loadedmetadata', () => {
@@ -246,17 +253,46 @@ export class AudioController {
     on(this.audio, 'loadstart', () => this.setDisabled(true), { signal });
     on(this.audio, 'play', () => {
       this.updatePlayButton();
+      this.#startTickLoop(runTick);
       this.onPlay?.();
     }, { signal });
+    on(this.audio, 'playing', () => {
+      this.#startTickLoop(runTick);
+    }, { signal });
     on(this.audio, 'pause', () => {
+      this.#stopTickLoop();
       this.updatePlayButton();
       this.onPersist?.(this.currentTime);
     }, { signal });
     on(this.audio, 'ended', () => {
+      this.#stopTickLoop();
       this.updatePlayButton();
       this.onEnded?.();
     }, { signal });
-    on(this.audio, 'error', () => this.setDisabled(true), { signal });
+    on(this.audio, 'error', () => {
+      this.#stopTickLoop();
+      this.setDisabled(true);
+    }, { signal });
+  }
+
+  #startTickLoop(runTick) {
+    this.#stopTickLoop();
+    const step = () => {
+      if (!this.audio || this.audio.paused) {
+        this.rafId = null;
+        return;
+      }
+      runTick();
+      this.rafId = requestAnimationFrame(step);
+    };
+    this.rafId = requestAnimationFrame(step);
+  }
+
+  #stopTickLoop() {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
   }
 
   /**
