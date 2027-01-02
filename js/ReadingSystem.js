@@ -77,9 +77,11 @@ export class ReadingSystem {
       onTick: (currentTime, duration) => this.#onAudioTick(currentTime, duration),
       onPersist: () => this.#saveProgress(),
       onEnded: () => this.#onAudioEnded(),
+      onClipEnded: () => this.#onClipEnded(),
+      onWaitingResume: () => this.#onWaitingResume(),
       onLoaded: () => this.toast.show('音频已加载', { type: 'success' }),
       onPlay: () => this.#onAudioPlay(),
-      onSeek: () => this.#onAudioSeek(),
+      onSeek: (time, wasPlaying) => this.#onAudioSeek(time, wasPlaying),
     });
 
     this.lyricsView = new LyricsView({
@@ -346,6 +348,22 @@ export class ReadingSystem {
     return this.currentIsSRT ? SRTParser : LRCParser;
   }
 
+  #getSentenceBoundaries(index, duration = this.player.duration) {
+    if (index < 0 || !this.state.currentLyrics.length) return null;
+    return this.#parser().getSentenceBoundaries(this.state.currentLyrics, index, duration);
+  }
+
+  /**
+   * 尝试用 Web Audio 内存切片播放指定句子，解码未完成时返回 false
+   */
+  #playClipForIndex(index, options = {}) {
+    const boundaries = this.#getSentenceBoundaries(index);
+    if (!boundaries || !Number.isFinite(boundaries.startTime) || !Number.isFinite(boundaries.endTime)) {
+      return false;
+    }
+    return this.player.playClip(boundaries.startTime, boundaries.endTime, options);
+  }
+
   #restorePreferences() {
     const storedLoop = getStorage(this.config.STORAGE_KEYS.LOOP_MODE);
     if (this.config.LOOP_MODES.includes(storedLoop)) {
@@ -394,42 +412,103 @@ export class ReadingSystem {
   }
 
   #onLyricActivate(index, time) {
+    const targetTime = this.state.currentLyrics[index]?.time ?? time;
+    this.#setHighlight(index);
+
     if (this.state.loopMode === 'one' || this.state.loopMode === 'click') {
       this.state.sentenceLoopIndex = index;
+      if (this.#playClipForIndex(index, { loop: this.state.loopMode === 'one' })) {
+        this.#saveProgress(targetTime);
+        return;
+      }
     }
+
     if (this.state.loopMode === 'follow') {
       this.#clearFollowWait();
       this.state.followSentenceIndex = index;
+      if (this.#playClipForIndex(index, { loop: false })) {
+        this.#saveProgress(targetTime);
+        return;
+      }
     }
-    const targetTime = this.state.currentLyrics[index]?.time ?? time;
-    this.#setHighlight(index);
-    this.player.seek(targetTime);
-    this.player.play();
+
+    if (this.player.inClip) {
+      this.player.exitClip({ resume: true, time: targetTime });
+    } else {
+      this.player.seek(targetTime);
+      this.player.play();
+    }
     this.#saveProgress(targetTime);
   }
 
   #onAudioPlay() {
-    if (this.state.loopMode !== 'follow') return;
-    this.#clearFollowWait();
-    this.state.followSentenceIndex = this.#parser().findLyricIndexByTime(
-      this.state.currentLyrics,
-      this.player.currentTime
-    );
+    if (this.player.inClip) return;
+
+    if (this.state.loopMode === 'one' || this.state.loopMode === 'click') {
+      const idx = this.state.sentenceLoopIndex >= 0
+        ? this.state.sentenceLoopIndex
+        : this.#parser().findLyricIndexByTime(this.state.currentLyrics, this.player.currentTime);
+      if (idx >= 0) {
+        this.state.sentenceLoopIndex = idx;
+        this.#setHighlight(idx);
+        this.#playClipForIndex(idx, { loop: this.state.loopMode === 'one' });
+      }
+      return;
+    }
+
+    if (this.state.loopMode === 'follow') {
+      this.#clearFollowWait();
+      const idx = this.#parser().findLyricIndexByTime(
+        this.state.currentLyrics,
+        this.player.currentTime
+      );
+      this.state.followSentenceIndex = idx;
+      if (idx >= 0) {
+        this.#setHighlight(idx);
+        this.#playClipForIndex(idx, { loop: false });
+      }
+    }
   }
 
-  #onAudioSeek() {
-    if (this.state.loopMode !== 'follow') return;
-    this.#clearFollowWait();
-    this.state.followSentenceIndex = this.#parser().findLyricIndexByTime(
-      this.state.currentLyrics,
-      this.player.currentTime
-    );
+  #onAudioSeek(time = this.player.currentTime, wasPlaying = !this.player.paused) {
+    if (this.state.loopMode === 'follow') {
+      this.#clearFollowWait();
+      const idx = this.#parser().findLyricIndexByTime(this.state.currentLyrics, time);
+      this.state.followSentenceIndex = idx;
+      this.#setHighlight(idx);
+      if (idx >= 0 && this.#playClipForIndex(idx, { loop: false, autoplay: wasPlaying })) {
+        return;
+      }
+      this.player.seek(time);
+      return;
+    }
+
+    if (this.state.loopMode === 'one' || this.state.loopMode === 'click') {
+      const idx = this.#parser().findLyricIndexByTime(this.state.currentLyrics, time);
+      this.state.sentenceLoopIndex = idx;
+      this.#setHighlight(idx);
+      if (idx >= 0 && this.#playClipForIndex(idx, {
+        loop: this.state.loopMode === 'one',
+        autoplay: wasPlaying,
+      })) {
+        return;
+      }
+      this.player.seek(time);
+      return;
+    }
+
+    if (this.player.inClip) {
+      this.player.exitClip({ resume: wasPlaying, time });
+    }
     this.#syncHighlight();
   }
 
   #onAudioTick(currentTime, duration) {
     if (!this.ready) return;
-    this.#handleSentence(currentTime, duration);
+    // 切片模式下由原生 <audio> 精准控制起止和循环，不再用 JS 抢跳
+    if (!this.player.inClip) {
+      this.#handleSentence(currentTime, duration);
+    }
     this.#syncHighlight();
     this.persistProgress();
   }
@@ -451,7 +530,9 @@ export class ReadingSystem {
       ? locked
       : this.state.followWaitIndex >= 0
         ? this.state.followWaitIndex
-        : this.#parser().findLyricIndexByTime(this.state.currentLyrics, this.player.currentTime);
+        : this.state.loopMode === 'follow' && this.player.inClip && this.state.followSentenceIndex >= 0
+          ? this.state.followSentenceIndex
+          : this.#parser().findLyricIndexByTime(this.state.currentLyrics, this.player.currentTime);
     this.#setHighlight(index);
   }
 
@@ -464,15 +545,17 @@ export class ReadingSystem {
     const locked = this.#lockedSentenceIndex();
     if (locked < 0 || !Number.isFinite(currentTime)) return;
 
-    const boundaries = this.#parser().getSentenceBoundaries(
-      this.state.currentLyrics,
-      locked,
-      duration
-    );
+    const boundaries = this.#getSentenceBoundaries(locked, duration);
     if (!boundaries || !Number.isFinite(boundaries.startTime)) return;
 
     const endTime = boundaries.endTime;
     if (currentTime < endTime) return;
+
+    // 缓冲如果已解码好，直接无缝升级为精准切片模式
+    if (this.#playClipForIndex(locked, { loop: this.state.loopMode === 'one' })) {
+      this.#setHighlight(locked);
+      return;
+    }
 
     this.player.seek(boundaries.startTime);
     if (this.state.loopMode === 'click') {
@@ -482,7 +565,7 @@ export class ReadingSystem {
   }
 
   /**
-   * 跟读模式：每句播完后暂停 1.2 倍句长的时间，再继续下一句
+   * 跟读模式兜底逻辑（仅在音频尚未解码完成时走这里）
    */
   #handleFollow(currentTime, duration) {
     if (!Number.isFinite(currentTime)) return;
@@ -501,7 +584,7 @@ export class ReadingSystem {
     if (index === this.state.followSentenceIndex) return;
 
     const endedIndex = this.state.followSentenceIndex;
-    const boundaries = this.#parser().getSentenceBoundaries(lyrics, endedIndex, duration);
+    const boundaries = this.#getSentenceBoundaries(endedIndex, duration);
     const next = lyrics[index];
     if (!boundaries || !next) {
       this.state.followSentenceIndex = index;
@@ -513,19 +596,82 @@ export class ReadingSystem {
       / this.state.playbackRate;
 
     this.player.pause();
-    this.player.seek(next.time);
     this.state.followSentenceIndex = index;
     this.state.followWaitIndex = endedIndex;
     this.#setHighlight(endedIndex);
     this.player.setWaiting(true);
 
     this.followTimer = setTimeout(() => {
-      this.followTimer = null;
-      this.state.followWaitIndex = -1;
-      this.player.setWaiting(false);
-      if (this.state.loopMode !== 'follow' || this.state.currentLyrics !== lyrics) return;
-      this.player.play();
+      this.#advanceFollow(index, lyrics);
     }, waitMs);
+  }
+
+  /**
+   * 切片播完后触发（点读模式停在句尾，跟读模式等待后播下一句）
+   */
+  #onClipEnded() {
+    if (this.state.loopMode === 'click') {
+      this.player.seekClipStart();
+      this.#setHighlight(this.state.sentenceLoopIndex);
+      this.#saveProgress();
+      return;
+    }
+
+    if (this.state.loopMode === 'follow') {
+      const lyrics = this.state.currentLyrics;
+      const endedIndex = this.state.followSentenceIndex;
+      const nextIndex = endedIndex + 1;
+      if (endedIndex < 0 || nextIndex >= lyrics.length) {
+        this.#clearFollowWait();
+        this.player.seekClipStart();
+        this.#saveProgress();
+        return;
+      }
+
+      const boundaries = this.#getSentenceBoundaries(endedIndex);
+      const sentenceDuration = boundaries
+        ? Math.max(0.1, boundaries.endTime - boundaries.startTime)
+        : 1;
+      const waitMs = (sentenceDuration * this.config.PLAYER.FOLLOW_WAIT_RATIO * 1000)
+        / this.state.playbackRate;
+
+      this.state.followWaitIndex = endedIndex;
+      this.#setHighlight(endedIndex);
+      this.player.setWaiting(true);
+
+      this.followTimer = setTimeout(() => {
+        this.#advanceFollow(nextIndex, lyrics);
+      }, waitMs);
+    }
+  }
+
+  #onWaitingResume() {
+    if (this.state.loopMode !== 'follow' || this.followTimer === null) return;
+    const lyrics = this.state.currentLyrics;
+    const nextIndex = this.state.followSentenceIndex + 1;
+    this.#advanceFollow(nextIndex, lyrics);
+  }
+
+  #advanceFollow(nextIndex, lyrics) {
+    this.followTimer = null;
+    this.state.followWaitIndex = -1;
+    this.player.setWaiting(false);
+    if (this.state.loopMode !== 'follow' || this.state.currentLyrics !== lyrics) return;
+    if (nextIndex < 0 || nextIndex >= lyrics.length) return;
+
+    this.state.followSentenceIndex = nextIndex;
+    this.#setHighlight(nextIndex);
+    if (this.#playClipForIndex(nextIndex, { loop: false })) return;
+
+    const nextTime = lyrics[nextIndex]?.time;
+    if (Number.isFinite(nextTime)) {
+      if (this.player.inClip) {
+        this.player.exitClip({ resume: true, time: nextTime });
+      } else {
+        this.player.seek(nextTime);
+        this.player.play();
+      }
+    }
   }
 
   #clearFollowWait() {
@@ -576,17 +722,36 @@ export class ReadingSystem {
     if (!this.config.LOOP_MODES.includes(mode)) return;
 
     const changed = mode !== this.state.loopMode;
+    const wasPlaying = !this.player.paused;
+    const currentTime = this.player.currentTime;
     this.state.loopMode = mode;
-
-    if ((mode === 'one' || mode === 'click') && this.state.currentLyricIndex >= 0) {
-      this.state.sentenceLoopIndex = this.state.currentLyricIndex;
-    }
-    if (mode === 'follow' || mode === 'list' || mode === 'default' || mode === 'book') {
-      this.state.sentenceLoopIndex = -1;
-    }
 
     this.#clearFollowWait();
     this.state.followSentenceIndex = -1;
+
+    if (mode === 'one' || mode === 'click') {
+      const idx = this.state.currentLyricIndex >= 0
+        ? this.state.currentLyricIndex
+        : this.#parser().findLyricIndexByTime(this.state.currentLyrics, currentTime);
+      this.state.sentenceLoopIndex = idx;
+      if (wasPlaying && idx >= 0) {
+        this.#playClipForIndex(idx, { loop: mode === 'one' });
+      }
+    } else if (mode === 'follow') {
+      this.state.sentenceLoopIndex = -1;
+      const idx = this.state.currentLyricIndex >= 0
+        ? this.state.currentLyricIndex
+        : this.#parser().findLyricIndexByTime(this.state.currentLyrics, currentTime);
+      this.state.followSentenceIndex = idx;
+      if (wasPlaying && idx >= 0) {
+        this.#playClipForIndex(idx, { loop: false });
+      }
+    } else {
+      this.state.sentenceLoopIndex = -1;
+      if (this.player.inClip) {
+        this.player.exitClip({ resume: wasPlaying, time: currentTime });
+      }
+    }
 
     setStorage(this.config.STORAGE_KEYS.LOOP_MODE, mode);
     this.player.setLoop(mode === 'list');
